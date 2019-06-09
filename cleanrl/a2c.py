@@ -5,8 +5,8 @@ import torch.nn as nn
 import torch.optim as optim
 import torch.nn.functional as F
 from tensorboardX import SummaryWriter
-from common import preprocess_obs_space, preprocess_ac_space
 
+from cleanrl.common import preprocess_obs_space, preprocess_ac_space
 import argparse
 import numpy as np
 import gym
@@ -16,7 +16,7 @@ import random
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='A2C agent')
     # Common arguments
-    parser.add_argument('--gym-id', type=str, default="CartPole-v0",
+    parser.add_argument('--gym-id', type=str, default="Taxi-v2",
                        help='the id of the gym environment')
     parser.add_argument('--learning-rate', type=float, default=7e-4,
                        help='the learning rate of the optimizer')
@@ -93,7 +93,7 @@ writer = SummaryWriter(f"runs/{experiment_name}")
 global_step = 0
 while global_step < args.total_timesteps:
     next_obs = np.array(env.reset())
-    actions = torch.zeros((args.episode_length,))
+    actions = np.empty((args.episode_length,), dtype=object)
     rewards, dones = np.zeros((2, args.episode_length))
     obs = np.empty((args.episode_length,) + env.observation_space.shape)
     
@@ -110,11 +110,10 @@ while global_step < args.total_timesteps:
         # TODO: put action logic here
         logits = pg.forward(obs[step])
         values[step] = vf.forward(obs[step])
-        probs, action, neglogprobs[step], entropys[step] = preprocess_ac_fn(logits)
+        probs, actions[step], neglogprobs[step], entropys[step] = preprocess_ac_fn(logits)
         
         # TRY NOT TO MODIFY: execute the game and log data.
-        actions[step] = action
-        next_obs, rewards[step], dones[step], _ = env.step(int(actions[step].numpy()))
+        next_obs, rewards[step], dones[step], _ = env.step(actions[step])
         next_obs = np.array(next_obs)
         if dones[step]:
             break
@@ -139,3 +138,4 @@ while global_step < args.total_timesteps:
     # TRY NOT TO MODIFY: record rewards for plotting purposes
     writer.add_scalar("charts/episode_reward", rewards.sum(), global_step)
     writer.add_scalar("charts/global_step", global_step, global_step)
+env.close()
