@@ -349,6 +349,7 @@ while global_step < args.total_timesteps:
             # Policy loss and updates
             resampled_actions, logp_pis = pg.get_actions(observation_batch)
 
+            # Apparently, no_grad() breaks the learning here.
             qf1_pi = qf1.forward(observation_batch, resampled_actions)
             qf2_pi = qf2.forward(observation_batch, resampled_actions)
 
