@@ -41,6 +41,8 @@ if __name__ == "__main__":
                        help='run the script in production mode and use wandb to log outputs')
     parser.add_argument('--wandb-project-name', type=str, default="cleanRL",
                        help="the wandb's project name")
+    parser.add_argument('--notb', action='store_true',
+        help='No Tensorboard logging')
 
     # Algorithm specific arguments
     parser.add_argument('--buffer-size', type=int, default=int( 5e4),
@@ -238,9 +240,12 @@ def test_agent( env, policy, eval_episodes=1):
 
 # TRY NOT TO MODIFY: start the game
 experiment_name = f"{args.gym_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
-writer = SummaryWriter(f"runs/{experiment_name}")
-writer.add_text('hyperparameters', "|param|value|\n|-|-|\n%s" % (
-        '\n'.join([f"|{key}|{value}|" for key, value in vars(args).items()])))
+
+if not args.notb:
+    writer = SummaryWriter(f"runs/{experiment_name}")
+    writer.add_text('hyperparameters', "|param|value|\n|-|-|\n%s" % (
+            '\n'.join([f"|{key}|{value}|" for key, value in vars(args).items()])))
+
 if args.prod_mode:
     import wandb
     wandb.init(project=args.wandb_project_name, tensorboard=True, config=vars(args), name=experiment_name)
@@ -305,6 +310,10 @@ while global_step < args.total_timesteps:
             # pi, log_pi, _ = pg.sample(s_obs)
             resampled_actions, logp_pis = pg.get_actions(observation_batch)
 
+            # with torch.no_grad():
+            # NOtes: With the no_grad, the policy loss stops goind down after ~2000 iters
+            # Hypothesis: the Differentiability of the Q function seems to be leveraged for better policy
+            # updates.
             qf1_pi = qf1.forward(observation_batch, resampled_actions)
             qf2_pi = qf2.forward(observation_batch, resampled_actions)
             min_qf_pi = torch.min(qf1_pi, qf2_pi).view(-1)
@@ -337,13 +346,15 @@ while global_step < args.total_timesteps:
                 eval_ep_length_mean = np.mean( eval_ep_lengths)
 
                 # Log to TBoard
-                writer.add_scalar("eval/episode_return", eval_return_mean, global_step)
-                writer.add_scalar("eval/episode_length", eval_ep_length_mean, global_step)
+                if not args.notb:
+                    writer.add_scalar("eval/episode_return", eval_return_mean, global_step)
+                    writer.add_scalar("eval/episode_length", eval_ep_length_mean, global_step)
 
-            writer.add_scalar("train/q1_loss", qf1_loss.item(), global_step)
-            writer.add_scalar("train/q2_loss", qf2_loss.item(), global_step)
-            writer.add_scalar("train/policy_loss", policy_loss.item(), global_step)
-            writer.add_scalar("train/entropy", entropy_batch.mean().item(), global_step)
+            if not args.notb:
+                writer.add_scalar("train/q1_loss", qf1_loss.item(), global_step)
+                writer.add_scalar("train/q2_loss", qf2_loss.item(), global_step)
+                writer.add_scalar("train/policy_loss", policy_loss.item(), global_step)
+                writer.add_scalar("train/entropy", entropy_batch.mean().item(), global_step)
 
             if global_step > 0 and global_step % 100 == 0:
                 print( "Step %d: Poloss: %.6f -- Q1Loss: %.6f -- Q2Loss: %.6f"
@@ -351,8 +362,9 @@ while global_step < args.total_timesteps:
 
         if done:
             # MODIFIED: Logging the trainin episode return and length, then resetting their holders
-            writer.add_scalar("eval/train_episode_return", train_episode_return, global_step)
-            writer.add_scalar("eval/train_episode_length", train_episode_length, global_step)
+            if not args.notb:
+                writer.add_scalar("eval/train_episode_return", train_episode_return, global_step)
+                writer.add_scalar("eval/train_episode_length", train_episode_length, global_step)
 
             train_episode_return = 0.
             train_episode_length = 0
