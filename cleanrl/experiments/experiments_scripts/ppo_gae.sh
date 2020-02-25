@@ -1,3 +1,5 @@
+# This script studies the effectiveness of GAE
+
 NUM_CORES=2
 export MKL_NUM_THREADS=$NUM_CORES OMP_NUM_THREADS=$NUM_CORES
 for seed in {1..2}
