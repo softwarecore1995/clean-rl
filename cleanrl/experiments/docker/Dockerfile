@@ -1,6 +1,6 @@
 FROM pytorch/pytorch:1.4-cuda10.1-cudnn7-runtime
 
-RUN pip install gym pybullet
+RUN pip install gym[box2d] pybullet
 RUN apt-get update && \
     apt-get -y install xvfb ffmpeg
 RUN git clone https://github.com/vwxyzjn/cleanrl && \
