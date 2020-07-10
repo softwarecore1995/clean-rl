@@ -428,13 +428,11 @@ env = gym.wrappers.RecordEpisodeStatistics(env) # records episode reward in `inf
 if args.capture_video:
     env = QValueVisualizationWrapper(env)
     env = Monitor(env, f'videos/{experiment_name}')
-env = wrap_pytorch(
-    wrap_deepmind(
+env = wrap_deepmind(
         env,
         clip_rewards=True,
         frame_stack=True,
         scale=False,
-    )
 )
 random.seed(args.seed)
 np.random.seed(args.seed)
@@ -508,7 +506,7 @@ class QNetwork(nn.Module):
 
     def forward(self, x):
         x = torch.Tensor(x).to(device)
-        return self.network(x)
+        return self.network(x.permute(0, 3, 1, 2))
 
 def linear_schedule(start_e: float, end_e: float, duration: int, t: int):
     slope =  (end_e - start_e) / duration
@@ -529,6 +527,7 @@ episode_reward = 0
 for global_step in range(args.total_timesteps):
     # ALGO LOGIC: put action logic here
     epsilon = linear_schedule(args.start_e, args.end_e, args.exploration_fraction*args.total_timesteps, global_step)
+    obs = np.array(obs)
     logits = q_network.forward(obs.reshape((1,)+obs.shape))
     if args.capture_video:
         env.set_q_values(logits.tolist())
