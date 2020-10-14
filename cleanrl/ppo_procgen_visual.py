@@ -293,14 +293,14 @@ class Agent(nn.Module):
         super(Agent, self).__init__()
         self.network = nn.Sequential(
             Scale(1/255),
-            layer_init(nn.Conv2d(channels, 32, 8, stride=4)),
+            layer_init(nn.Conv2d(channels, 32, 4, stride=3)),
             nn.ReLU(),
-            layer_init(nn.Conv2d(32, 64, 4, stride=2)),
+            layer_init(nn.Conv2d(32, 64, 3, stride=2)),
             nn.ReLU(),
-            layer_init(nn.Conv2d(64, 64, 3, stride=1)),
+            layer_init(nn.Conv2d(64, 32, 3, stride=1)),
             nn.ReLU(),
             nn.Flatten(),
-            layer_init(nn.Linear(1024, 512)),
+            layer_init(nn.Linear(8*8*32, 512)),
             nn.ReLU()
         )
         self.actor = layer_init(nn.Linear(512, envs.action_space.n), std=0.01)
