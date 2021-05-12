@@ -27,7 +27,7 @@ parser.add_argument('--other-args', type=str, default="",
 parser.add_argument('--job-queue', type=str, default="cleanrl",
                    help='the name of the job queue')
 parser.add_argument('--wandb-key', type=str, default="",
-                   help='the wandb key. If not provided, the script will try to read the env variable `WANDB_KEY`')
+                   help='the wandb key. If not provided, the script will try to read from `~/.netrc`')
 parser.add_argument('--docker-repo', type=str, default="vwxyzjn/cleanrl:latest",
                    help='the name of the job queue')
 parser.add_argument('--job-definition', type=str, default="cleanrl",
@@ -66,10 +66,10 @@ done
 with open(f"{args.exp_script}", "w+") as f:
     f.write(final_str)
 
-# get env variable values
 if not args.wandb_key:
-    args.wandb_key = os.environ['WANDB_KEY']
+    args.wandb_key = requests.utils.get_netrc_auth("https://api.wandb.ai")[-1]
 assert len(args.wandb_key) > 0, "set the environment variable `WANDB_KEY` to your WANDB API key, something like `export WANDB_KEY=fdsfdsfdsfads` "
+
 # extract runs from bash scripts
 final_run_cmds = []
 with open(args.exp_script) as f:
