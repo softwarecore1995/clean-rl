@@ -465,20 +465,23 @@ def start_policy_worker(inputs):
                     continue
             with sw.timer('prepare_data'):
                 ls = np.concatenate(policy_requests)
-                rollout_worker_idxs = ls.T[0,::args.num_envs//args.num_env_split]
-                split_idxs = ls.T[1,::args.num_envs//args.num_env_split]
-                step_idxs = ls.T[-1,::args.num_envs//args.num_env_split]
                 idxs = tuple(ls.T)
             with sw.timer('index'):
                 t1 = next_obs[idxs[:-1]]
             with sw.timer('create array at gpu'):
-                next_o = torch.tensor(t1, device=device)
+                next_o = torch.Tensor(t1).to(device, non_blocking=True)
+            with sw.timer('prepare_data2'):
+                rollout_worker_idxs = ls.T[0,::args.num_envs//args.num_env_split]
+                split_idxs = ls.T[1,::args.num_envs//args.num_env_split]
+                step_idxs = ls.T[-1,::args.num_envs//args.num_env_split]
             with sw.timer('inference'):
                 with torch.no_grad():
                     a, l, _ = agent.get_action(next_o)
+                    v = agent.get_value(next_o)
             with sw.timer('move_to_cpu'):
                 actions[idxs] = a.cpu()
                 logprobs[idxs] = l.cpu()
+                values[idxs] = v.flatten().cpu()
             with sw.timer('execute_action'):
                 for j in range(len(rollout_worker_idxs)):
                     rollout_worker_idx = rollout_worker_idxs[j]
@@ -486,19 +489,17 @@ def start_policy_worker(inputs):
                     step_idx = step_idxs[j]
                     rollout_task_queues[rollout_worker_idx].put([split_idx,step_idx])
             with sw.timer('update_policy'):
-                if step % 10 == 0:
-                    try:
-                        new_policies = new_policy_queues[i].get_many(timeout=0.005)
-                        agent.load_state_dict(new_policies[-1])
-                    except Empty:
-                        pass
+                try:
+                    new_policies = new_policy_queues[i].get_many(timeout=0.005)
+                    agent.load_state_dict(new_policies[-1])
+                except Empty:
+                    pass
         if step % 100 == 0:
-            print(ls.shape)
+            # print(ls.shape)
             print(stopwatch.format_report(sw.get_last_aggregated_report()))
         # raise
         
 def learn(inputs):
-    # raise
     i, args, experiment_name, lock, stats_queue, device, \
         next_obs, next_done, obs, actions, logprobs, rewards, dones, values, traj_availables,\
         rollout_task_queues, policy_request_queues, learner_request_queue, new_policy_queues = inputs
@@ -529,6 +530,7 @@ def learn(inputs):
             split_idxs = ls.T[1,::args.num_envs//args.num_env_split]
             step_idxs = ls.T[-1,::args.num_envs//args.num_env_split]
             idxs = tuple(ls.T)
+
 
         next_done = torch.tensor(s_next_done[idxs[:-1]], device=device)
         next_obs = torch.tensor(s_next_obs[idxs[:-1]], device=device)
@@ -578,6 +580,7 @@ def learn(inputs):
         # target_agent = Agent(4).to(device)
         inds = np.arange(len(b_obs))
         minibatch_ind = inds
+        # print("==============", b_obs.shape)
         # for i_epoch_pi in range(args.update_epochs):
         #     np.random.shuffle(inds)
         #     target_agent.load_state_dict(agent.state_dict())
