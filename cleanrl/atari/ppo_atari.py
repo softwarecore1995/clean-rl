@@ -35,7 +35,7 @@ def parse_args():
         help='the learning rate of the optimizer')
     parser.add_argument('--seed', type=int, default=1,
         help='seed of the experiment')
-    parser.add_argument('--total-timesteps', type=int, default=10000,
+    parser.add_argument('--total-timesteps', type=int, default=10000000,
         help='total timesteps of the experiments')
     parser.add_argument('--torch-deterministic', type=lambda x:bool(strtobool(x)), default=True, nargs='?', const=True,
         help='if toggled, `torch.backends.cudnn.deterministic=False`')
@@ -92,13 +92,13 @@ def parse_args():
     return args
 
 
-def make_env(gym_id, seed, idx):
+def make_env(gym_id, seed, idx, capture_video, experiment_name):
     def thunk():
         env = gym.make(gym_id)
         env = NoopResetEnv(env, noop_max=30)
         env = MaxAndSkipEnv(env, skip=4)
         env = gym.wrappers.RecordEpisodeStatistics(env)
-        if args.capture_video:
+        if capture_video:
             if idx == 0:
                 env = Monitor(env, f"videos/{experiment_name}")
         env = EpisodicLifeEnv(env)
@@ -110,7 +110,6 @@ def make_env(gym_id, seed, idx):
         env.action_space.seed(seed)
         env.observation_space.seed(seed)
         return env
-
     return thunk
 
 
@@ -189,7 +188,7 @@ if __name__ == "__main__":
 
     # env setup
     envs = VecFrameStack(
-        DummyVecEnv([make_env(args.gym_id, args.seed + i, i) for i in range(args.num_envs)]),
+        DummyVecEnv([make_env(args.gym_id, args.seed + i, i, args.capture_video, experiment_name) for i in range(args.num_envs)]),
         4,
     )
     assert isinstance(envs.action_space, Discrete), "only discrete action space is supported"
@@ -238,7 +237,7 @@ if __name__ == "__main__":
             logprobs[step] = logproba
 
             # TRY NOT TO MODIFY: execute the game and log data.
-            next_obs, rs, ds, infos = envs.step(action)
+            next_obs, rs, ds, infos = envs.step(action.cpu().numpy())
             next_obs = torch.Tensor(next_obs).to(device)
             rewards[step], next_done = torch.tensor(rs).to(device).view(-1), torch.Tensor(ds).to(device)
 
