@@ -1,4 +1,4 @@
-name: Poetry lock and export
+name: Poetry lock and export (MacOs host)
 
 on:
   push:
