@@ -1,3 +1,18 @@
+"""
+# throughput
+python sebulba_ppo_envpool.py --exp-name sebulba_ppo_envpool_thpt --actor-device-ids 0 --learner-device-ids 1 --update-epochs 8 --profile --test-actor-learner-throughput --track
+
+# shared: actor on GPU0 and learner on GPU0
+python sebulba_ppo_envpool.py --exp-name sebulba_ppo_envpool_1gpu --actor-device-ids 0 --learner-device-ids 0 --track
+
+# separate: actor on GPU0 and learner on GPU1
+python sebulba_ppo_envpool.py --exp-name sebulba_ppo_envpool_a0_l1 --actor-device-ids 0 --learner-device-ids 1 --track
+
+# shared: actor on GPU0 and learner on GPU0,1
+python sebulba_ppo_envpool.py --exp-name sebulba_ppo_envpool_a0_l01 --actor-device-ids 0 --learner-device-ids 0 1 --track
+
+
+"""
 # docs and experiment results can be found at https://docs.cleanrl.dev/rl-algorithms/ppo/#ppo_atari_envpool_async_jax_scan_impalanet_machadopy
 # https://gregorygundersen.com/blog/2020/02/09/log-sum-exp/
 import argparse
@@ -13,7 +28,6 @@ os.environ[
     "XLA_PYTHON_CLIENT_MEM_FRACTION"
 ] = "0.6"  # see https://github.com/google/jax/discussions/6332#discussioncomment-1279991
 os.environ["XLA_FLAGS"] = "--xla_cpu_multi_thread_eigen=false " "intra_op_parallelism_threads=1"
-import multiprocessing as mp
 import queue
 import threading
 
@@ -93,11 +107,21 @@ def parse_args():
         help="the maximum norm for the gradient clipping")
     parser.add_argument("--target-kl", type=float, default=None,
         help="the target KL divergence threshold")
+
+    parser.add_argument("--actor-device-ids", type=int, nargs="+", default=[0], # type is actually List[int]
+        help="the device ids that actor workers will use")
+    parser.add_argument("--learner-device-ids", type=int, nargs="+", default=[0], # type is actually List[int]
+        help="the device ids that actor workers will use")
+    parser.add_argument("--profile", type=lambda x: bool(strtobool(x)), default=False, nargs="?", const=True,
+        help="whether to call block_until_ready() for profiling")
+    parser.add_argument("--test-actor-learner-throughput", type=lambda x: bool(strtobool(x)), default=False, nargs="?", const=True,
+        help="whether to test actor-learner throughput by removing the actor-learner communication")
     args = parser.parse_args()
     args.batch_size = int(args.num_envs * args.num_steps)
     args.minibatch_size = int(args.batch_size // args.num_minibatches)
     args.num_updates = args.total_timesteps // args.batch_size
     args.async_update = int(args.num_envs / args.async_batch_size)
+    assert len(args.actor_device_ids) == 1, "only 1 actor_device_ids is supported now"
     # fmt: on
     return args
 
@@ -216,6 +240,144 @@ def get_action_and_value(
     return action, logprob, value.squeeze(), key
 
 
+def rollout(
+    key: jax.random.PRNGKey,
+    args,
+    rollout_queue,
+    params_queue: queue.Queue,
+    writer,
+    learner_devices,
+):
+    envs = make_env(args.env_id, args.seed, args.num_envs, args.async_batch_size)()
+    global_step = 0
+    # TRY NOT TO MODIFY: start the game
+    start_time = time.time()
+
+    # put data in the last index
+    episode_returns = np.zeros((args.num_envs,), dtype=np.float32)
+    returned_episode_returns = np.zeros((args.num_envs,), dtype=np.float32)
+    episode_lengths = np.zeros((args.num_envs,), dtype=np.float32)
+    returned_episode_lengths = np.zeros((args.num_envs,), dtype=np.float32)
+    envs.async_reset()
+
+    params_queue_get_time = deque(maxlen=10)
+    rollout_time = deque(maxlen=10)
+    data_transfer_time = deque(maxlen=10)
+    for update in range(1, args.num_updates + 2):
+        obs = []
+        dones = []
+        actions = []
+        logprobs = []
+        values = []
+        env_ids = []
+        rewards = []
+        truncations = []
+        terminations = []
+        env_recv_time = 0
+        inference_time = 0
+        storage_time = 0
+        env_send_time = 0
+
+        # NOTE: This is a major difference from the sync version:
+        # at the end of the rollout phase, the sync version will have the next observation
+        # ready for the value bootstrap, but the async version will not have it.
+        # for this reason we do `num_steps + 1`` to get the extra states for value bootstrapping.
+        # but note that the extra states are not used for the loss computation in the next iteration,
+        # while the sync version will use the extra state for the loss computation.
+        params_queue_get_time_start = time.time()
+        if args.test_actor_learner_throughput:
+            try:
+                params = params_queue.get(timeout=0.02)
+            except queue.Empty:
+                # print("params_queue.get timeout triggered")
+                pass
+        else:
+            params = params_queue.get()
+        params_queue_get_time.append(time.time() - params_queue_get_time_start)
+        writer.add_scalar("stats/params_queue_get_time", np.mean(params_queue_get_time), global_step)
+        rollout_time_start = time.time()
+        for _ in range(
+            args.async_update, (args.num_steps + 1) * args.async_update
+        ):  # num_steps + 1 to get the states for value bootstrapping.
+            env_recv_time_start = time.time()
+            next_obs, next_reward, next_done, info = envs.recv()
+            env_recv_time += time.time() - env_recv_time_start
+            global_step += len(next_done)
+            env_id = info["env_id"]
+
+            inference_time_start = time.time()
+            action, logprob, value, key = get_action_and_value(params, next_obs, key, envs.single_action_space.n)
+            inference_time += time.time() - inference_time_start
+
+            env_send_time_start = time.time()
+            envs.send(np.array(action), env_id)
+            env_send_time += time.time() - env_send_time_start
+            storage_time_start = time.time()
+            obs.append(next_obs)
+            dones.append(next_done)
+            values.append(value)
+            actions.append(action)
+            logprobs.append(logprob)
+            env_ids.append(env_id)
+            rewards.append(next_reward)
+            truncations.append(info["TimeLimit.truncated"])
+            terminations.append(info["terminated"])
+            episode_returns[env_id] += info["reward"]
+            returned_episode_returns[env_id] = np.where(
+                info["terminated"] + info["TimeLimit.truncated"], episode_returns[env_id], returned_episode_returns[env_id]
+            )
+            episode_returns[env_id] *= (1 - info["terminated"]) * (1 - info["TimeLimit.truncated"])
+            episode_lengths[env_id] += 1
+            returned_episode_lengths[env_id] = np.where(
+                info["terminated"] + info["TimeLimit.truncated"], episode_lengths[env_id], returned_episode_lengths[env_id]
+            )
+            episode_lengths[env_id] *= (1 - info["terminated"]) * (1 - info["TimeLimit.truncated"])
+            storage_time += time.time() - storage_time_start
+        if args.profile:
+            action.block_until_ready()
+        rollout_time.append(time.time() - rollout_time_start)
+        writer.add_scalar("stats/rollout_time", np.mean(rollout_time), global_step)
+
+        avg_episodic_return = np.mean(returned_episode_returns)
+        print(f"global_step={global_step}, avg_episodic_return={avg_episodic_return}")
+        writer.add_scalar("charts/avg_episodic_return", avg_episodic_return, global_step)
+        writer.add_scalar("charts/avg_episodic_length", np.mean(returned_episode_lengths), global_step)
+        print("SPS:", int(global_step / (time.time() - start_time)))
+        writer.add_scalar("charts/SPS", int(global_step / (time.time() - start_time)), global_step)
+
+        writer.add_scalar("stats/truncations", np.sum(truncations), global_step)
+        writer.add_scalar("stats/terminations", np.sum(terminations), global_step)
+        writer.add_scalar("stats/env_recv_time", env_recv_time, global_step)
+        writer.add_scalar("stats/inference_time", inference_time, global_step)
+        writer.add_scalar("stats/storage_time", storage_time, global_step)
+        writer.add_scalar("stats/env_send_time", env_send_time, global_step)
+        if update == 1 or not args.test_actor_learner_throughput:
+            data_transfer_time_start = time.time()
+            b_obs, b_actions, b_logprobs, b_advantages, b_returns, b_inds = prepare_data(
+                obs,
+                dones,
+                values,
+                actions,
+                logprobs,
+                env_ids,
+                rewards,
+            )
+            rollout_queue.put(
+                (
+                    global_step,
+                    update,
+                    jax.device_put_sharded(jnp.array_split(b_obs, len(learner_devices)), learner_devices),
+                    jax.device_put_sharded(jnp.array_split(b_actions, len(learner_devices)), learner_devices),
+                    jax.device_put_sharded(jnp.array_split(b_logprobs, len(learner_devices)), learner_devices),
+                    jax.device_put_sharded(jnp.array_split(b_advantages, len(learner_devices)), learner_devices),
+                    jax.device_put_sharded(jnp.array_split(b_returns, len(learner_devices)), learner_devices),
+                    jax.device_put_sharded(jnp.array_split(b_inds, len(learner_devices)), learner_devices),
+                )
+            )
+            data_transfer_time.append(time.time() - data_transfer_time_start)
+            writer.add_scalar("stats/data_transfer_time", np.mean(data_transfer_time), global_step)
+
+
 @partial(jax.jit, static_argnums=(3))
 def get_action_and_value2(
     params: flax.core.FrozenDict,
@@ -232,33 +394,6 @@ def get_action_and_value2(
     entropy = -p_log_p.sum(-1)
     value = Critic().apply(params.critic_params, hidden).squeeze()
     return logprob, entropy, value
-
-
-def compute_gae_once(carry, x):
-    lastvalues, lastdones, advantages, lastgaelam, final_env_ids, final_env_id_checked = carry
-    (
-        done,
-        value,
-        eid,
-        reward,
-    ) = x
-    nextnonterminal = 1.0 - lastdones[eid]
-    nextvalues = lastvalues[eid]
-    delta = jnp.where(final_env_id_checked[eid] == -1, 0, reward + args.gamma * nextvalues * nextnonterminal - value)
-    advantages = delta + args.gamma * args.gae_lambda * nextnonterminal * lastgaelam[eid]
-    final_env_ids = jnp.where(final_env_id_checked[eid] == 1, 1, 0)
-    final_env_id_checked = final_env_id_checked.at[eid].set(
-        jnp.where(final_env_id_checked[eid] == -1, 1, final_env_id_checked[eid])
-    )
-
-    # the last_ variables keeps track of the actual `num_steps`
-    lastgaelam = lastgaelam.at[eid].set(advantages)
-    lastdones = lastdones.at[eid].set(done)
-    lastvalues = lastvalues.at[eid].set(value)
-    return (lastvalues, lastdones, advantages, lastgaelam, final_env_ids, final_env_id_checked), (
-        advantages,
-        final_env_ids,
-    )
 
 
 @jax.jit
@@ -280,6 +415,32 @@ def compute_gae(
     lastgaelam = jnp.zeros(args.num_envs)
     lastdones = jnp.zeros(args.num_envs) + 1
     lastvalues = jnp.zeros(args.num_envs)
+
+    def compute_gae_once(carry, x):
+        lastvalues, lastdones, advantages, lastgaelam, final_env_ids, final_env_id_checked = carry
+        (
+            done,
+            value,
+            eid,
+            reward,
+        ) = x
+        nextnonterminal = 1.0 - lastdones[eid]
+        nextvalues = lastvalues[eid]
+        delta = jnp.where(final_env_id_checked[eid] == -1, 0, reward + args.gamma * nextvalues * nextnonterminal - value)
+        advantages = delta + args.gamma * args.gae_lambda * nextnonterminal * lastgaelam[eid]
+        final_env_ids = jnp.where(final_env_id_checked[eid] == 1, 1, 0)
+        final_env_id_checked = final_env_id_checked.at[eid].set(
+            jnp.where(final_env_id_checked[eid] == -1, 1, final_env_id_checked[eid])
+        )
+
+        # the last_ variables keeps track of the actual `num_steps`
+        lastgaelam = lastgaelam.at[eid].set(advantages)
+        lastdones = lastdones.at[eid].set(done)
+        lastvalues = lastvalues.at[eid].set(value)
+        return (lastvalues, lastdones, advantages, lastgaelam, final_env_ids, final_env_id_checked), (
+            advantages,
+            final_env_ids,
+        )
 
     (_, _, _, _, final_env_ids, final_env_id_checked), (advantages, final_env_ids) = jax.lax.scan(
         compute_gae_once,
@@ -322,151 +483,6 @@ def ppo_loss(params, x, a, logp, mb_advantages, mb_returns, action_dim):
     entropy_loss = entropy.mean()
     loss = pg_loss - args.ent_coef * entropy_loss + v_loss * args.vf_coef
     return loss, (pg_loss, v_loss, entropy_loss, jax.lax.stop_gradient(approx_kl))
-
-
-def rollout(
-    key: jax.random.PRNGKey,
-    args,
-    rollout_queue,
-    params_queue,
-    writer,
-):
-    devices = jax.devices("gpu")
-    envs = make_env(args.env_id, args.seed, args.num_envs, args.async_batch_size)()
-    global_step = 0
-    # TRY NOT TO MODIFY: start the game
-    start_time = time.time()
-    args.async_update = int(args.num_envs / args.async_batch_size)
-
-    # put data in the last index
-    episode_returns = np.zeros((args.num_envs,), dtype=np.float32)
-    returned_episode_returns = np.zeros((args.num_envs,), dtype=np.float32)
-    episode_lengths = np.zeros((args.num_envs,), dtype=np.float32)
-    returned_episode_lengths = np.zeros((args.num_envs,), dtype=np.float32)
-    envs.async_reset()
-
-    params_queue_get_time = deque(maxlen=10)
-    for update in range(1, args.num_updates + 2):
-        obs = []
-        dones = []
-        actions = []
-        logprobs = []
-        values = []
-        env_ids = []
-        rewards = []
-        truncations = []
-        terminations = []
-        env_recv_time = 0
-        inference_time = 0
-        storage_time = 0
-        env_send_time = 0
-
-        # NOTE: This is a major difference from the sync version:
-        # at the end of the rollout phase, the sync version will have the next observation
-        # ready for the value bootstrap, but the async version will not have it.
-        # for this reason we do `num_steps + 1`` to get the extra states for value bootstrapping.
-        # but note that the extra states are not used for the loss computation in the next iteration,
-        # while the sync version will use the extra state for the loss computation.
-        params_queue_get_time_start = time.time()
-        params = params_queue.get()
-        params_queue_get_time.append(time.time() - params_queue_get_time_start)
-        writer.add_scalar("stats/params_queue_get_time", np.mean(params_queue_get_time), global_step)
-        for _ in range(
-            args.async_update, (args.num_steps + 1) * args.async_update
-        ):  # num_steps + 1 to get the states for value bootstrapping.
-            env_recv_time_start = time.time()
-            next_obs, next_reward, next_done, info = envs.recv()
-            env_recv_time += time.time() - env_recv_time_start
-            global_step += len(next_done)
-            env_id = info["env_id"]
-
-            inference_time_start = time.time()
-            action, logprob, value, key = get_action_and_value(params, next_obs, key, envs.single_action_space.n)
-            inference_time += time.time() - inference_time_start
-
-            env_send_time_start = time.time()
-            envs.send(np.array(action), env_id)
-            env_send_time += time.time() - env_send_time_start
-            storage_time_start = time.time()
-            obs.append(next_obs)
-            dones.append(next_done)
-            values.append(value)
-            actions.append(action)
-            logprobs.append(logprob)
-            env_ids.append(env_id)
-            rewards.append(next_reward)
-            truncations.append(info["TimeLimit.truncated"])
-            terminations.append(info["terminated"])
-            episode_returns[env_id] += info["reward"]
-            returned_episode_returns[env_id] = np.where(
-                info["terminated"] + info["TimeLimit.truncated"], episode_returns[env_id], returned_episode_returns[env_id]
-            )
-            episode_returns[env_id] *= (1 - info["terminated"]) * (1 - info["TimeLimit.truncated"])
-            episode_lengths[env_id] += 1
-            returned_episode_lengths[env_id] = np.where(
-                info["terminated"] + info["TimeLimit.truncated"], episode_lengths[env_id], returned_episode_lengths[env_id]
-            )
-            episode_lengths[env_id] *= (1 - info["terminated"]) * (1 - info["TimeLimit.truncated"])
-            storage_time += time.time() - storage_time_start
-
-        avg_episodic_return = np.mean(returned_episode_returns)
-        # print(returned_episode_returns)
-        print(f"global_step={global_step}, avg_episodic_return={avg_episodic_return}")
-        writer.add_scalar("charts/avg_episodic_return", avg_episodic_return, global_step)
-        writer.add_scalar("charts/avg_episodic_length", np.mean(returned_episode_lengths), global_step)
-        print("SPS:", int(global_step / (time.time() - start_time)))
-        writer.add_scalar("charts/SPS", int(global_step / (time.time() - start_time)), global_step)
-
-        writer.add_scalar("stats/truncations", np.sum(truncations), global_step)
-        writer.add_scalar("stats/terminations", np.sum(terminations), global_step)
-        writer.add_scalar("stats/env_recv_time", env_recv_time, global_step)
-        writer.add_scalar("stats/inference_time", inference_time, global_step)
-        writer.add_scalar("stats/storage_time", storage_time, global_step)
-        writer.add_scalar("stats/env_send_time", env_send_time, global_step)
-        # rollout_queue.put((
-        #     global_step,
-        #     obs,
-        #     dones,
-        #     values,
-        #     actions,
-        #     logprobs,
-        #     env_ids,
-        #     rewards,
-        # ))
-        # rollout_queue.put(
-        #     (
-        #         global_step,
-        #         update,
-        #         jax.device_put(jnp.asarray(obs), devices[1]),
-        #         jax.device_put(jnp.asarray(dones), devices[1]),
-        #         jax.device_put(jnp.asarray(values), devices[1]),
-        #         jax.device_put(jnp.asarray(actions), devices[1]),
-        #         jax.device_put(jnp.asarray(logprobs), devices[1]),
-        #         jax.device_put(jnp.asarray(env_ids), devices[1]),
-        #         jax.device_put(jnp.asarray(rewards), devices[1]),
-        #     )
-        # )
-        b_obs, b_actions, b_logprobs, b_advantages, b_returns, b_inds = prepare_data(
-            obs,
-            dones,
-            values,
-            actions,
-            logprobs,
-            env_ids,
-            rewards,
-        )
-        rollout_queue.put(
-            (
-                global_step,
-                update,
-                jax.device_put_sharded(jnp.array_split(b_obs, len(devices)), devices),
-                jax.device_put_sharded(jnp.array_split(b_actions, len(devices)), devices),
-                jax.device_put_sharded(jnp.array_split(b_logprobs, len(devices)), devices),
-                jax.device_put_sharded(jnp.array_split(b_advantages, len(devices)), devices),
-                jax.device_put_sharded(jnp.array_split(b_returns, len(devices)), devices),
-                jax.device_put_sharded(jnp.array_split(b_inds, len(devices)), devices),
-            )
-        )
 
 
 @jax.jit
@@ -512,7 +528,7 @@ def prepare_data(
     rewards = rewards.reshape(-1)[next_index_ranges].reshape((args.num_steps) * args.async_update, args.async_batch_size)
     advantages, returns, _, final_env_ids = compute_gae(env_ids, rewards, values, dones)
     b_inds = jnp.nonzero(final_env_ids.reshape(-1), size=(args.num_steps) * args.async_update * args.async_batch_size)[0]
-    b_obs = obs.reshape((-1,) + envs.single_observation_space.shape)
+    b_obs = obs.reshape((-1,) + obs.shape[2:])
     b_actions = actions.reshape(-1)
     b_logprobs = logprobs.reshape(-1)
     b_advantages = advantages.reshape(-1)
@@ -532,6 +548,8 @@ def single_device_update(
     action_dim,
     key: jax.random.PRNGKey,
 ):
+    ppo_loss_grad_fn = jax.value_and_grad(ppo_loss, has_aux=True)
+
     def update_epoch(carry, _):
         agent_state, key = carry
         key, subkey = jax.random.split(key)
@@ -577,9 +595,7 @@ def single_device_update(
 
 
 if __name__ == "__main__":
-    mp.set_start_method("forkserver")
     devices = jax.devices("gpu")
-    jax.config.update("jax_default_device", devices[1])
     args = parse_args()
     run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
     if args.track:
@@ -635,43 +651,45 @@ if __name__ == "__main__":
         ),
     )
 
-    ppo_loss_grad_fn = jax.value_and_grad(ppo_loss, has_aux=True)
-
     multi_device_update = jax.pmap(
         single_device_update,
         axis_name="devices",
-        devices=devices,
+        devices=[devices[d_id] for d_id in args.learner_device_ids],
         in_axes=(None, 0, 0, 0, 0, 0, 0, None, None),
         out_axes=(None, 0, 0, 0, 0, 0, None, None),
         static_broadcasted_argnums=(7),
     )
 
     rollout_queue = queue.Queue(maxsize=2)
-    params_queue = queue.Queue(maxsize=2)
-    params_queue.put(jax.device_put(agent_state.params, devices[0]))
-    for i in range(1):
+    params_queues = []
+    for d_id in args.actor_device_ids:
+        params_queue = queue.Queue(maxsize=2)
+        params_queue.put(jax.device_put(agent_state.params, devices[d_id]))
         threading.Thread(
             target=rollout,
             args=(
-                jax.device_put(key, devices[0]),
+                jax.device_put(key, devices[d_id]),
                 args,
                 rollout_queue,
                 params_queue,
                 writer,
+                [devices[d_id] for d_id in args.learner_device_ids],
             ),
         ).start()
+        params_queues.append(params_queue)
 
     rollout_queue_get_time = deque(maxlen=10)
+    learner_update = 0
     while True:
-        rollout_queue_get_time_start = time.time()
-        global_step, update, b_obs, b_actions, b_logprobs, b_advantages, b_returns, b_inds = rollout_queue.get()
-        rollout_queue_get_time.append(time.time() - rollout_queue_get_time_start)
-        writer.add_scalar("stats/rollout_queue_get_time", np.mean(rollout_queue_get_time), global_step)
+        learner_update += 1
+        if learner_update == 1 or not args.test_actor_learner_throughput:
+            rollout_queue_get_time_start = time.time()
+            global_step, update, b_obs, b_actions, b_logprobs, b_advantages, b_returns, b_inds = rollout_queue.get()
+            rollout_queue_get_time.append(time.time() - rollout_queue_get_time_start)
+            writer.add_scalar("stats/rollout_queue_get_time", np.mean(rollout_queue_get_time), global_step)
 
         training_time_start = time.time()
-        # update_ppo(agent_state,obs,dones,values,actions,logprobs,env_ids,rewards,key)
-        # multi_device_update(agent_state, b_obs, b_actions, b_logprobs, b_advantages, b_returns, b_inds, key)
-        (agent_state, loss, pg_loss, v_loss, entropy_loss, approx_kl, b_inds, key,) = multi_device_update(
+        (agent_state, loss, pg_loss, v_loss, entropy_loss, approx_kl, _, key) = multi_device_update(
             agent_state,
             b_obs,
             b_actions,
@@ -682,7 +700,11 @@ if __name__ == "__main__":
             envs.single_action_space.n,
             key,
         )
-        params_queue.put(jax.device_put(agent_state.params, devices[0]))
+        if learner_update == 1 or not args.test_actor_learner_throughput:
+            for i, d_id in enumerate(args.actor_device_ids):
+                params_queues[i].put(jax.device_put(agent_state.params, devices[d_id]))
+        if args.profile:
+            v_loss[-1, -1, -1].block_until_ready()
         writer.add_scalar("stats/training_time", time.time() - training_time_start, global_step)
         writer.add_scalar("stats/rollout_queue_size", rollout_queue.qsize(), global_step)
         writer.add_scalar("stats/params_queue_size", params_queue.qsize(), global_step)
